@@ -1,0 +1,17 @@
+# Checkov configuration (`make scan`, pre-commit, CI).
+# Every skip needs a reason. Prefer inline skips (#checkov:skip=ID:reason) on the specific
+# resource; use this list only for checks that don't fit this repo's design at all.
+framework:
+  - terraform
+quiet: true
+compact: true
+download-external-modules: false
+skip-path:
+  - labs # labs contain anti-patterns on purpose
+skip-check:
+  # Cross-region replication is a per-dataset decision (cost, data residency), not a module default.
+  - CKV_AWS_144
+  # SSE-KMS is supported via kms_key_arn; SSE-S3 is an acceptable default for most buckets.
+  - CKV_AWS_145
+  # S3 event notifications are only needed by buckets that drive workflows.
+  - CKV2_AWS_62

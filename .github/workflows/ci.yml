@@ -1,0 +1,259 @@
+# CI for pull requests:
+#   static  - fmt, doc links, validate, tflint, checkov, terraform test (modules + labs). No cloud access.
+#   detect  - which live stacks does this PR affect (directly or via local modules)?
+#   floci   - integration tests + a full apply/re-plan/destroy rehearsal of every stack against
+#             Floci, a local AWS emulator (service container). No AWS account involved.
+#   containers - lab 07 on the runner's Docker, lab 08 on a throwaway kind cluster.
+#   plan    - plan each affected stack with its read-only role; sticky PR comment per stack.
+#
+# Supply chain: third-party actions are referenced by major tag for readability. Pin them to
+# full commit SHAs before using this in production (e.g. run `pinact run`), and let Dependabot
+# keep the pins current. See docs/08-cicd-github-actions.md#hardening-github-actions.
+
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_PLUGIN_CACHE_DIR: ${{ github.workspace }}/.terraform.d/plugin-cache
+
+jobs:
+  static:
+    name: static checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read Terraform version
+        id: tfv
+        run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.tfv.outputs.version }}
+          terraform_wrapper: false
+
+      - name: Provider cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TF_PLUGIN_CACHE_DIR }}
+          key: tf-plugins-${{ runner.os }}-${{ hashFiles('**/versions.tf', '**/.terraform.lock.hcl') }}
+
+      - run: mkdir -p "$TF_PLUGIN_CACHE_DIR"
+
+      - name: terraform fmt
+        run: terraform fmt -check -diff -recursive
+
+      - name: Markdown links and anchors
+        run: make links
+
+      - name: terraform validate (every module, stack and lab)
+        run: make validate
+
+      - name: terraform test (modules and labs)
+        run: make test
+
+      - uses: terraform-linters/setup-tflint@v4
+
+      - name: tflint (modules and stacks)
+        run: make lint
+
+      - name: checkov
+        run: |
+          pipx install checkov
+          make scan
+
+  floci:
+    name: rehearsal on Floci (local AWS)
+    runs-on: ubuntu-latest
+    services:
+      floci:
+        image: floci/floci:latest # pin a tag for reproducible runs
+        ports:
+          - 4566:4566
+        env:
+          FLOCI_DEFAULT_REGION: eu-south-1
+          FLOCI_STORAGE_MODE: memory
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read Terraform version
+        id: tfv
+        run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.tfv.outputs.version }}
+          terraform_wrapper: false
+
+      - name: Wait for Floci
+        run: |
+          for i in $(seq 1 30); do
+            curl -s -o /dev/null http://localhost:4566/_localstack/health && exit 0
+            sleep 1
+          done
+          echo "Floci did not start" >&2
+          exit 1
+
+      - name: Module integration tests (tests-floci/)
+        run: make floci-test
+
+      - name: Rehearse every stack (apply, re-plan expecting no changes, destroy)
+        run: make floci-rehearsal
+
+  containers:
+    name: Docker and Kubernetes labs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read Terraform version
+        id: tfv
+        run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.tfv.outputs.version }}
+          terraform_wrapper: false
+
+      - name: Docker provider (lab 07)
+        run: make docker-lab
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: tf-lab
+          config: labs/08-kubernetes/kind.yaml
+
+      - name: Kubernetes + Helm providers (lab 08)
+        run: make k8s-lab KIND_CLUSTER=tf-lab
+
+  detect:
+    name: detect changed stacks
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.changed.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: changed
+        run: |
+          matrix="$(python3 scripts/changed-stacks.py "origin/${GITHUB_BASE_REF}")"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+          echo "Affected stacks: ${matrix}"
+
+  plan:
+    name: plan ${{ matrix.target.stack }}
+    needs: [static, detect]
+    if: needs.detect.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write       # OIDC
+      pull-requests: write  # sticky plan comment
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.detect.outputs.matrix) }}
+    concurrency:
+      group: plan-${{ matrix.target.stack }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        working-directory: ${{ matrix.target.stack }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read Terraform version
+        id: tfv
+        working-directory: .
+        run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.tfv.outputs.version }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars[format('AWS_PLAN_ROLE_ARN_{0}', matrix.target.ENV)] }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Once every stack has a committed .terraform.lock.hcl, add -lockfile=readonly here
+      # so CI fails instead of silently choosing provider versions.
+      - name: terraform init
+        run: terraform init
+
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -lock-timeout=5m -detailed-exitcode -no-color -out=tfplan > plan.log 2>&1
+          code=$?
+          set -e
+          cat plan.log
+          echo "exitcode=${code}" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then exit 1; fi
+          terraform show -no-color tfplan > plan.txt
+
+      - name: Sticky PR comment
+        if: always() && steps.plan.outputs.exitcode != ''
+        uses: actions/github-script@v7
+        env:
+          STACK: ${{ matrix.target.stack }}
+          EXIT_CODE: ${{ steps.plan.outputs.exitcode }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { STACK, EXIT_CODE, RUN_URL } = process.env;
+            const dir = path.join(process.env.GITHUB_WORKSPACE, STACK);
+            const read = (f) => fs.existsSync(path.join(dir, f)) ? fs.readFileSync(path.join(dir, f), 'utf8') : '';
+            const full = read('plan.txt') || read('plan.log');
+
+            const summary = (full.match(/^(Plan: .*|No changes\..*)$/m) || ['(see log)'])[0];
+            const destroys = (full.match(/will be destroyed|must be replaced/g) || []).length;
+            const status = EXIT_CODE === '1' ? '❌ plan failed' : EXIT_CODE === '2' ? '🟡 changes' : '✅ no changes';
+            const warning = destroys > 0 ? `\n> ⚠️ **${destroys} destroy/replace action(s).** Explain each one in the PR description.\n` : '';
+
+            const max = 60000;
+            const body_plan = full.length > max ? full.slice(0, max) + `\n... truncated, see ${RUN_URL}` : full;
+            const marker = `<!-- tf-plan:${STACK} -->`;
+            const body = [
+              marker,
+              `### \`${STACK}\`: ${status}`,
+              `**${summary}**`,
+              warning,
+              '<details><summary>Full plan</summary>',
+              '',
+              '```hcl',
+              body_plan,
+              '```',
+              '</details>',
+              '',
+              `<sub>[workflow run](${RUN_URL}) · commit ${context.sha.slice(0, 7)}</sub>`,
+            ].join('\n');
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(c => c.user.type === 'Bot' && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }

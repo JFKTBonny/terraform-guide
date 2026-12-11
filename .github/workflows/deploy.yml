@@ -1,0 +1,182 @@
+# Deploy on merge to main:
+#   detect - stacks affected by the pushed commits (or the one chosen manually)
+#   plan   - plan each stack with its read-only role; upload the saved plan
+#   apply  - one stack at a time, lower environments first; each job waits for its
+#            GitHub Environment (prod has required reviewers), then applies EXACTLY the saved plan.
+#
+# Supply chain: pin actions to commit SHAs before production use (see ci.yml header).
+
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "live/**"
+      - "modules/**"
+      - ".terraform-version"
+  workflow_dispatch:
+    inputs:
+      stack:
+        description: "Stack to deploy, e.g. live/dev/storage (empty = all)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false # never cancel a running apply
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.changed.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+          INPUT_STACK: ${{ inputs.stack }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            all="$(python3 scripts/changed-stacks.py --all)"
+            if [ -n "${INPUT_STACK}" ]; then
+              matrix="$(echo "${all}" | jq -c --arg s "${INPUT_STACK}" '[.[] | select(.stack == $s)]')"
+            else
+              matrix="${all}"
+            fi
+          elif [ -z "${BEFORE}" ] || [ "${BEFORE}" = "0000000000000000000000000000000000000000" ]; then
+            matrix="$(python3 scripts/changed-stacks.py --all)"
+          else
+            matrix="$(python3 scripts/changed-stacks.py "${BEFORE}")"
+          fi
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+          echo "Stacks to deploy: ${matrix}"
+
+  plan:
+    name: plan ${{ matrix.target.stack }}
+    needs: detect
+    if: needs.detect.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.detect.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.target.stack }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: tfv
+        working-directory: .
+        run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.tfv.outputs.version }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars[format('AWS_PLAN_ROLE_ARN_{0}', matrix.target.ENV)] }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - run: terraform init
+
+      - name: terraform plan
+        run: |
+          set +e
+          terraform plan -lock-timeout=5m -detailed-exitcode -out=tfplan
+          code=$?
+          set -e
+          if [ "$code" -eq 1 ]; then exit 1; fi
+          echo "$code" > exitcode
+          terraform show -no-color tfplan > plan.txt
+          {
+            echo "### Plan for \`${{ matrix.target.stack }}\`"
+            echo '```'
+            grep -E '^(Plan:|No changes\.)' plan.txt || true
+            grep -E 'will be destroyed|must be replaced' plan.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Plan files contain secrets in plain text: keep retention short.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.target.env }}-${{ strategy.job-index }}
+          path: |
+            ${{ matrix.target.stack }}/tfplan
+            ${{ matrix.target.stack }}/plan.txt
+            ${{ matrix.target.stack }}/exitcode
+            ${{ matrix.target.stack }}/.terraform.lock.hcl
+          retention-days: 1
+          include-hidden-files: true
+
+  apply:
+    name: apply ${{ matrix.target.stack }}
+    needs: [detect, plan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      max-parallel: 1   # one stack at a time, dev before prod (see changed-stacks.py ordering)
+      fail-fast: true   # if dev fails, prod is not attempted
+      matrix:
+        target: ${{ fromJSON(needs.detect.outputs.matrix) }}
+    environment: ${{ matrix.target.env }} # approval gate + environment-scoped AWS_APPLY_ROLE_ARN
+    defaults:
+      run:
+        working-directory: ${{ matrix.target.stack }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: tfv
+        working-directory: .
+        run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.tfv.outputs.version }}
+          terraform_wrapper: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ matrix.target.env }}-${{ strategy.job-index }}
+          path: ${{ matrix.target.stack }}
+
+      - name: Skip if nothing to apply
+        id: check
+        run: |
+          if [ "$(cat exitcode)" = "0" ]; then
+            echo "No changes for ${{ matrix.target.stack }}."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: terraform init
+        if: steps.check.outputs.skip != 'true'
+        run: terraform init
+
+      - name: terraform apply (saved plan)
+        if: steps.check.outputs.skip != 'true'
+        run: terraform apply -lock-timeout=5m tfplan

@@ -1,0 +1,18 @@
+# Floci: a free, open-source local AWS emulator (https://github.com/floci-io/floci).
+#   docker compose -f local/compose.yaml up -d      (or: make floci-up)
+# Every AWS service is served on http://localhost:4566. Nothing here touches real AWS.
+services:
+  floci:
+    image: floci/floci:latest # pin a version (floci/floci:<tag>) for reproducible CI
+    container_name: floci
+    ports:
+      - "4566:4566"
+    environment:
+      FLOCI_DEFAULT_REGION: eu-south-1
+      # memory: fastest, state lost on stop (best for tests and CI)
+      # hybrid / persistent / wal: keep resources across restarts (needs the volume below)
+      FLOCI_STORAGE_MODE: memory
+      # Set to "true" to enforce S3 auth, Block Public Access and bucket policies more strictly.
+      FLOCI_SERVICES_S3_ENFORCE_AUTH: "false"
+    # volumes:
+    #   - ./floci-data:/app/data

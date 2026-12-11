@@ -1,0 +1,52 @@
+# Terraform working directories and caches
+**/.terraform/*
+.terraform.d/
+
+# State: never commit (remote backends only)
+*.tfstate
+*.tfstate.*
+
+# Saved plans and plan exports contain secrets
+tfplan
+*.tfplan
+plan.txt
+plan.log
+plan.json
+exitcode
+
+# Floci emulator: local state and Terraform data dirs (scripts/floci.py)
+.floci/
+local/floci-data/
+
+# Logs
+crash.log
+crash.*.log
+tf.log
+
+# Local variable files that may contain secrets
+*.secret.tfvars
+secret*.tfvars
+*.auto.tfvars.json
+live/bootstrap/terraform.tfvars
+
+# CLI configuration (may contain tokens)
+.terraformrc
+terraform.rc
+
+# Local-only overrides
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Editors / OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+
+# DO commit: .terraform.lock.hcl (one per root stack)
+
+# Python caches (scripts/)
+__pycache__/
+*.pyc

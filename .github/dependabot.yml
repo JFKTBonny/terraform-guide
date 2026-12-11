@@ -1,0 +1,22 @@
+version: 2
+updates:
+  # Keep GitHub Actions (including SHA pins) up to date
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Providers and registry modules, per root stack (lock files are updated in the same PR)
+  - package-ecosystem: "terraform"
+    directories:
+      - "/live/bootstrap"
+      - "/live/dev/*"
+      - "/live/prod/*"
+    schedule:
+      interval: "weekly"
+    groups:
+      providers:
+        patterns: ["*"]

@@ -1,0 +1,47 @@
+# Install:   pipx install pre-commit && pre-commit install
+# Run all:   pre-commit run --all-files
+# Update:    pre-commit autoupdate
+repos:
+  - repo: https://github.com/antonbabenko/pre-commit-terraform
+    rev: v1.102.0
+    hooks:
+      - id: terraform_fmt
+      - id: terraform_validate
+        args:
+          - --hook-config=--retry-once-with-cleanup=true
+          - --tf-init-args=-backend=false
+      - id: terraform_tflint
+        files: ^(modules|live)/
+        args:
+          - --args=--config=__GIT_WORKING_DIR__/.tflint.hcl
+      - id: terraform_docs
+        files: ^modules/
+        args:
+          - --hook-config=--path-to-file=README.md
+          - --hook-config=--add-to-existing-file=true
+          - --hook-config=--create-file-if-not-exist=false
+      - id: terraform_checkov
+        files: ^(modules|live)/
+        args:
+          - --args=--config-file __GIT_WORKING_DIR__/.checkov.yaml
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+      - id: check-added-large-files
+      - id: forbid-new-submodules
+
+  # Block committed state, plans and secret tfvars even if .gitignore is bypassed
+  - repo: local
+    hooks:
+      - id: forbid-terraform-state
+        name: forbid Terraform state, plans and secret tfvars
+        entry: "Never commit Terraform state, saved plans or secret tfvars"
+        language: fail
+        files: '(\.tfstate(\.backup)?$|(^|/)tfplan$|\.tfplan$|secret.*\.tfvars$)'

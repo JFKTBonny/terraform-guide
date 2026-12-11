@@ -1,0 +1,7 @@
+# Changes to production and to identities need the platform team.
+# Replace @acme/... with your real teams.
+*                         @acme/infra-reviewers
+/live/prod/               @acme/platform
+/live/bootstrap/          @acme/platform
+/modules/github-oidc-role/ @acme/platform
+/.github/                 @acme/platform

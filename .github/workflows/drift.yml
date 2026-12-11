@@ -1,0 +1,129 @@
+# Nightly drift detection: plan every stack with its read-only role.
+#   exit 0 -> no drift: close any open drift issue for the stack
+#   exit 2 -> drift (or unapplied code on main): open or update one issue per stack
+#   exit 1 -> error: fail the job
+# `check` block warnings also show up in the plan output and the issue.
+
+name: drift
+
+on:
+  schedule:
+    - cron: "23 5 * * 1-5" # weekdays 05:23 UTC (off the hour to avoid scheduler congestion)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  stacks:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.all.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: all
+        run: echo "matrix=$(python3 scripts/changed-stacks.py --all)" >> "$GITHUB_OUTPUT"
+
+  drift:
+    name: drift ${{ matrix.target.stack }}
+    needs: stacks
+    if: needs.stacks.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.stacks.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.target.stack }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: tfv
+        working-directory: .
+        run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.tfv.outputs.version }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars[format('AWS_PLAN_ROLE_ARN_{0}', matrix.target.ENV)] }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - run: terraform init
+
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          # -lock=false: a read-only check shouldn't block real applies
+          terraform plan -lock=false -detailed-exitcode -no-color > plan.txt 2>&1
+          code=$?
+          set -e
+          cat plan.txt
+          echo "exitcode=${code}" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then exit 1; fi
+
+      - name: Open, update or close the drift issue
+        uses: actions/github-script@v7
+        env:
+          STACK: ${{ matrix.target.stack }}
+          EXIT_CODE: ${{ steps.plan.outputs.exitcode }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { STACK, EXIT_CODE, RUN_URL } = process.env;
+            const { owner, repo } = context.repo;
+            const title = `Drift detected: ${STACK}`;
+
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', labels: 'drift',
+            });
+            const existing = open.find(i => i.title === title);
+
+            if (EXIT_CODE === '0') {
+              if (existing) {
+                await github.rest.issues.createComment({ owner, repo, issue_number: existing.number, body: `Resolved: no drift as of ${RUN_URL}` });
+                await github.rest.issues.update({ owner, repo, issue_number: existing.number, state: 'closed' });
+              }
+              return;
+            }
+
+            let plan = fs.readFileSync(path.join(process.env.GITHUB_WORKSPACE, STACK, 'plan.txt'), 'utf8');
+            if (plan.length > 60000) plan = plan.slice(0, 60000) + '\n... truncated';
+            const summary = (plan.match(/^(Plan: .*|No changes\..*)$/m) || [''])[0];
+            const body = [
+              `Nightly plan for \`${STACK}\` found differences between code, state and reality.`,
+              '',
+              `**${summary}**`,
+              '',
+              'Next steps: if someone changed infrastructure by hand, either port the change to code or re-apply. If `main` has unapplied commits, run the deploy workflow. See docs/10-operations.md#drift.',
+              '',
+              '<details><summary>Plan</summary>',
+              '',
+              '```hcl',
+              plan,
+              '```',
+              '</details>',
+              '',
+              `[workflow run](${RUN_URL})`,
+            ].join('\n');
+
+            if (existing) {
+              await github.rest.issues.update({ owner, repo, issue_number: existing.number, body });
+            } else {
+              await github.rest.issues.create({ owner, repo, title, body, labels: ['drift'] });
+            }
