@@ -39,7 +39,7 @@ jobs:
     outputs:
       matrix: ${{ steps.changed.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -79,18 +79,18 @@ jobs:
       run:
         working-directory: ${{ matrix.target.stack }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: tfv
         working-directory: .
         run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ steps.tfv.outputs.version }}
           terraform_wrapper: false
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars[format('AWS_PLAN_ROLE_ARN_{0}', matrix.target.ENV)] }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -115,7 +115,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Plan files contain secrets in plain text: keep retention short.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tfplan-${{ matrix.target.env }}-${{ strategy.job-index }}
           path: |
@@ -143,18 +143,18 @@ jobs:
       run:
         working-directory: ${{ matrix.target.stack }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: tfv
         working-directory: .
         run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ steps.tfv.outputs.version }}
           terraform_wrapper: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: tfplan-${{ matrix.target.env }}-${{ strategy.job-index }}
           path: ${{ matrix.target.stack }}
@@ -167,7 +167,7 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         if: steps.check.outputs.skip != 'true'
         with:
           role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}

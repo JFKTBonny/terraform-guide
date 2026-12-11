@@ -24,7 +24,7 @@ jobs:
     outputs:
       matrix: ${{ steps.all.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: all
         run: echo "matrix=$(python3 scripts/changed-stacks.py --all)" >> "$GITHUB_OUTPUT"
 
@@ -45,18 +45,18 @@ jobs:
       run:
         working-directory: ${{ matrix.target.stack }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: tfv
         working-directory: .
         run: echo "version=$(cat .terraform-version)" >> "$GITHUB_OUTPUT"
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ steps.tfv.outputs.version }}
           terraform_wrapper: false
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars[format('AWS_PLAN_ROLE_ARN_{0}', matrix.target.ENV)] }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -76,7 +76,7 @@ jobs:
           if [ "$code" -eq 1 ]; then exit 1; fi
 
       - name: Open, update or close the drift issue
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           STACK: ${{ matrix.target.stack }}
           EXIT_CODE: ${{ steps.plan.outputs.exitcode }}
